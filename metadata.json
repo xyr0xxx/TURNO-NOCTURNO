@@ -1,0 +1,6 @@
+{
+  "name": "Turno Nocturno: Vigilancia 1993",
+  "description": "Juego de terror 3D en primera persona estilo oficina nocturna con controles táctiles horizontales, cámaras de seguridad, puertas blindadas y materiales PBR en Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #07090c;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle static CRT scanline texture for the surveillance feed overlay (zero GPU blur) */
+.crt-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.28) 3px,
+    rgba(0, 0, 0, 0.28) 4px
+  );
+}
+
+@keyframes cctv-flicker {
+  0%, 100% { opacity: 0.96; }
+  48% { opacity: 0.94; }
+  50% { opacity: 0.84; }
+  52% { opacity: 0.97; }
+  82% { opacity: 0.91; }
+  84% { opacity: 0.98; }
+}
+
+.cctv-frame-flicker {
+  animation: cctv-flicker 3.2s infinite;
+}
