@@ -18,6 +18,10 @@ export interface ProceduralTextureSet {
   posterRules: THREE.CanvasTexture;
   monitorScreen: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
+  porcelainColor: THREE.CanvasTexture;
+  tatteredClothColor: THREE.CanvasTexture;
+  rustedEndoColor: THREE.CanvasTexture;
+  setAnisotropy: (cap: number) => void;
   dispose: () => void;
 }
 
@@ -47,7 +51,7 @@ function configureTexture(
     tex.repeat.set(options.repeatX, options.repeatY);
   }
   if (options.anisotropy) {
-    tex.anisotropy = options.anisotropy;
+    tex.anisotropy = Math.max(1, options.anisotropy);
   }
   tex.needsUpdate = true;
   return tex;
@@ -55,8 +59,10 @@ function configureTexture(
 
 export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
   const created: THREE.CanvasTexture[] = [];
-  const track = (t: THREE.CanvasTexture): THREE.CanvasTexture => {
+  const anisoTracked: THREE.CanvasTexture[] = [];
+  const track = (t: THREE.CanvasTexture, trackAniso = true): THREE.CanvasTexture => {
     created.push(t);
+    if (trackAniso) anisoTracked.push(t);
     return t;
   };
 
@@ -366,7 +372,82 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
   csCtx.fillStyle = grad;
   csCtx.fillRect(0, 0, 128, 128);
-  const contactShadow = track(configureTexture(csCanvas, { srgb: true }));
+  const contactShadow = track(configureTexture(csCanvas, { srgb: true }), false);
+
+  // 11. Cracked Weathered Porcelain Mask Texture
+  const [porcCanvas, porcCtx] = makeCanvas(256, 256);
+  porcCtx.fillStyle = '#ddd7ca';
+  porcCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 380; i += 1) {
+    const shade = 165 + Math.floor(Math.random() * 55);
+    porcCtx.fillStyle = `rgba(${shade},${shade - 5},${shade - 12},0.12)`;
+    porcCtx.beginPath();
+    porcCtx.arc(Math.random() * 256, Math.random() * 256, 4 + Math.random() * 18, 0, Math.PI * 2);
+    porcCtx.fill();
+  }
+  // Hairline dark fractures & soot smudges
+  porcCtx.strokeStyle = 'rgba(26, 22, 18, 0.65)';
+  for (let c = 0; c < 18; c += 1) {
+    porcCtx.lineWidth = 0.7 + Math.random() * 1.1;
+    let cx = Math.random() * 256;
+    let cy = Math.random() * 256;
+    porcCtx.beginPath();
+    porcCtx.moveTo(cx, cy);
+    for (let seg = 0; seg < 6; seg += 1) {
+      cx += (Math.random() - 0.5) * 32;
+      cy += (Math.random() - 0.5) * 32;
+      porcCtx.lineTo(cx, cy);
+    }
+    porcCtx.stroke();
+  }
+  const porcelainColor = track(
+    configureTexture(porcCanvas, { srgb: true, repeatX: 1, repeatY: 1, anisotropy: maxAnisotropy }),
+  );
+
+  // 12. Stained Tattered Linen / Burlap Cloth Texture
+  const [clothCanvas, clothCtx] = makeCanvas(256, 256);
+  clothCtx.fillStyle = '#a8a091';
+  clothCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 3) {
+    const v = 132 + Math.floor(Math.random() * 38);
+    clothCtx.fillStyle = `rgba(${v},${v - 4},${v - 10},0.35)`;
+    clothCtx.fillRect(0, y, 256, 1);
+  }
+  for (let x = 0; x < 256; x += 3) {
+    const v = 128 + Math.floor(Math.random() * 42);
+    clothCtx.fillStyle = `rgba(${v},${v - 5},${v - 12},0.3)`;
+    clothCtx.fillRect(x, 0, 1, 256);
+  }
+  // Mold, oil, and rust stains
+  for (let i = 0; i < 60; i += 1) {
+    const r = 6 + Math.random() * 24;
+    clothCtx.fillStyle =
+      i % 3 === 0 ? 'rgba(62, 34, 18, 0.22)' : 'rgba(28, 30, 22, 0.24)';
+    clothCtx.beginPath();
+    clothCtx.arc(Math.random() * 256, Math.random() * 256, r, 0, Math.PI * 2);
+    clothCtx.fill();
+  }
+  const tatteredClothColor = track(
+    configureTexture(clothCanvas, { srgb: true, repeatX: 1, repeatY: 1, anisotropy: maxAnisotropy }),
+  );
+
+  // 13. Corroded Rusted Endoskeleton Iron Texture
+  const [rustCanvas, rustCtx] = makeCanvas(256, 256);
+  rustCtx.fillStyle = '#3b322d';
+  rustCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 420; i += 1) {
+    const pick = Math.random();
+    rustCtx.fillStyle =
+      pick < 0.45
+        ? 'rgba(116, 56, 24, 0.34)'
+        : pick < 0.8
+          ? 'rgba(26, 22, 20, 0.42)'
+          : 'rgba(130, 122, 112, 0.2)';
+    rustCtx.fillRect(Math.random() * 256, Math.random() * 256, 3 + Math.random() * 14, 2 + Math.random() * 10);
+  }
+  const rustedEndoColor = track(
+    configureTexture(rustCanvas, { srgb: true, repeatX: 1, repeatY: 1, anisotropy: maxAnisotropy }),
+  );
 
   return {
     floorColor,
@@ -386,6 +467,18 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     posterRules,
     monitorScreen,
     contactShadow,
+    porcelainColor,
+    tatteredClothColor,
+    rustedEndoColor,
+    setAnisotropy: (cap: number) => {
+      const clamped = Math.max(1, Math.min(cap, maxAnisotropy));
+      for (const tex of anisoTracked) {
+        if (tex.anisotropy !== clamped) {
+          tex.anisotropy = clamped;
+          tex.needsUpdate = true;
+        }
+      }
+    },
     dispose: () => {
       for (const tex of created) {
         tex.dispose();

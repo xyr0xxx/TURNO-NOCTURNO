@@ -23,12 +23,14 @@ import {
   toggleVentSeal,
   triggerJumpscareDefeat,
 } from '../game/gameState';
+import { AdaptiveResolutionController } from '../game/performance';
 import {
   advanceProgressOnNightWin,
   hasSavedProgress,
   loadSavedProgress,
   resetCampaignProgress,
   saveCampaignProgress,
+  saveGraphicsQuality,
   TOTAL_NIGHTS,
 } from '../game/progression';
 import { OfficeSceneManager } from '../game/scene';
@@ -104,6 +106,18 @@ export function GameViewport({
 
     let savedProgress = loadSavedProgress();
     const audio = new AudioEngine();
+    const adaptiveRes = new AdaptiveResolutionController();
+
+    const unlockOnce = () => {
+      audio.unlock();
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+      window.removeEventListener('touchstart', unlockOnce);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('keydown', unlockOnce, { passive: true });
+    window.addEventListener('touchstart', unlockOnce, { passive: true });
+
     const startNight = autostart ? 1 : savedProgress.currentNight;
     const ai = new AIDirector(undefined, undefined, startNight);
     let activeAttacker: { id: string; name: string; variant: AnimatronicVariant } | null = null;
@@ -201,7 +215,7 @@ export function GameViewport({
       const next = toggleHallLight(state, side);
       if (next !== state) {
         state = next;
-        audio.playButtonClick(760);
+        audio.playUiSound('toggle');
         syncHudNow(true);
       }
     };
@@ -211,14 +225,15 @@ export function GameViewport({
       audio.unlock();
       if (!canActivateMusicBox(state)) {
         if (state.phase === 'playing') {
-          audio.playButtonClick(240);
+          audio.playUiSound('disabled');
         }
         return;
       }
       const next = activateMusicBox(state);
       if (next !== state) {
         state = next;
-        audio.playMusicBoxLure();
+        audio.playUiSound('confirm');
+        audio.playMusicBoxLure(next.systems.musicBoxRoom ?? 'CAM_1A');
         syncHudNow(true);
       }
     };
@@ -226,7 +241,12 @@ export function GameViewport({
     const handleToggleVentSeal = (side: DoorSide) => {
       if (ai.isAnyAttacking()) return;
       audio.unlock();
-      if (!canToggleVentSeal(state)) return;
+      if (!canToggleVentSeal(state)) {
+        if (state.phase === 'playing') {
+          audio.playUiSound('disabled');
+        }
+        return;
+      }
       const next = toggleVentSeal(state, side);
       if (next !== state) {
         state = next;
@@ -263,7 +283,7 @@ export function GameViewport({
 
     const startNightWithIntro = (night: number) => {
       audio.unlock();
-      audio.playButtonClick(820);
+      audio.playUiSound('confirm');
       audio.playNightStartChime();
       activeAttacker = null;
       ai.reset(1337 + night * 197, night);
@@ -300,11 +320,14 @@ export function GameViewport({
 
     const handleSkipNightIntro = () => {
       audio.unlock();
+      audio.playUiSound('click');
       state = beginShiftFromIntro(state);
       syncHudNow(true);
     };
 
     const handleReturnTitle = () => {
+      audio.unlock();
+      audio.playUiSound('back');
       keysPressed.clear();
       activeAttacker = null;
       savedProgress = loadSavedProgress();
@@ -321,15 +344,20 @@ export function GameViewport({
 
     const handlePause = () => {
       if (state.phase === 'playing' && !ai.isAnyAttacking()) {
+        audio.unlock();
+        audio.playUiSound('back');
         keysPressed.clear();
         state = { ...state, phase: 'paused' };
         audio.updateContinuousState({
           dt: 0,
-          playing: false,
+          phase: 'paused',
+          yaw: state.yaw,
           fanRunning: false,
           lightActive: false,
+          lightSide: null,
           monitorOpen: false,
           activeCamera: state.systems.activeCamera,
+          ventAlertSide: null,
         });
         syncHudNow(true);
       }
@@ -338,6 +366,7 @@ export function GameViewport({
     const handleResume = () => {
       if (state.phase === 'paused') {
         audio.unlock();
+        audio.playUiSound('confirm');
         keysPressed.clear();
         state = { ...state, phase: 'playing' };
         syncHudNow(true);
@@ -345,7 +374,11 @@ export function GameViewport({
     };
 
     const handleSetQuality = (q: GraphicsQuality) => {
+      audio.unlock();
+      audio.playUiSound('quality');
       state = { ...state, quality: q };
+      saveGraphicsQuality(q);
+      adaptiveRes.reset(1.0);
       sceneMgr?.applyQuality(q);
       syncHudNow(true);
     };
@@ -355,15 +388,22 @@ export function GameViewport({
       const nextMuted = !state.muted;
       state = { ...state, muted: nextMuted };
       audio.setMuted(nextMuted);
+      if (!nextMuted) {
+        audio.playUiSound('toggle');
+      }
       syncHudNow(true);
     };
 
     const handleToggleDebug = () => {
+      audio.unlock();
+      audio.playUiSound('toggle');
       state = toggleDebugMode(state);
       syncHudNow(true);
     };
 
     const handleSetAggressiveness = (level: number, animatronicId?: string) => {
+      audio.unlock();
+      audio.playUiSound('click');
       ai.setAnimatronicAggressiveness(level, animatronicId);
       syncHudNow(true);
     };
@@ -647,7 +687,7 @@ export function GameViewport({
         }
         for (const cue of aiResult.animatronicCues) {
           if (cue.kind === 'step') {
-            audio.playAnimatronicStep(cue.side, cue.distanceNorm);
+            audio.playAnimatronicStep(cue.position, cue.distanceNorm);
           } else if (cue.kind === 'door_blocked') {
             audio.playDoorBlockedThud(cue.side);
             cameraSys.addShake(0.28);
@@ -697,23 +737,33 @@ export function GameViewport({
           attackState: ai.getAttackState(),
         });
 
-        audio.updateContinuousState({
-          dt,
-          playing: state.phase === 'playing',
-          fanRunning: state.systems.fanRunning,
-          lightActive: state.systems.leftLightOn || state.systems.rightLightOn,
-          lightSide: state.systems.leftLightOn
-            ? 'left'
-            : state.systems.rightLightOn
-              ? 'right'
-              : null,
-          monitorOpen: state.systems.monitorOpen,
-          activeCamera: state.systems.activeCamera,
-        });
-
         if (nowMs - lastHudSyncTime >= 110) {
           lastHudSyncTime = nowMs;
           syncHudNow(false);
+        }
+      }
+
+      const ventWarningSide = ai.getActiveVentWarningSide();
+      audio.updateContinuousState({
+        dt,
+        phase: state.phase,
+        yaw: state.yaw,
+        fanRunning: state.systems.fanRunning,
+        lightActive: state.systems.leftLightOn || state.systems.rightLightOn,
+        lightSide: state.systems.leftLightOn
+          ? 'left'
+          : state.systems.rightLightOn
+            ? 'right'
+            : null,
+        monitorOpen: state.systems.monitorOpen,
+        activeCamera: state.systems.activeCamera,
+        ventAlertSide: ventWarningSide,
+      });
+
+      if (state.phase === 'playing' || state.phase === 'title') {
+        const res = adaptiveRes.recordFrame(rawDt, state.quality, sceneMgr.isSoftwareGl);
+        if (res.changed) {
+          sceneMgr.setResolutionScale(res.scale);
         }
       }
 
@@ -723,7 +773,7 @@ export function GameViewport({
         systems: state.systems,
         lampMultiplier,
         animatronics: ai.getVisualStates(state),
-        ventWarningSide: ai.getActiveVentWarningSide(),
+        ventWarningSide,
       });
 
       sceneMgr.render(cameraSys.camera);
@@ -748,6 +798,9 @@ export function GameViewport({
       canvasEl.removeEventListener('pointerup', onPointerUpOrCancel);
       canvasEl.removeEventListener('pointercancel', onPointerUpOrCancel);
       canvasEl.removeEventListener('webglcontextlost', onContextLost);
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+      window.removeEventListener('touchstart', unlockOnce);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearInputsOnBlur);

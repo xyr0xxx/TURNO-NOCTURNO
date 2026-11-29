@@ -73,6 +73,8 @@ export interface QualityPresetConfig {
   bloomEnabled: boolean;
   antialias: boolean;
   fogDensity: number;
+  dustEnabled: boolean;
+  anisotropyCap: number;
 }
 
 export interface OfficeSystemsState {

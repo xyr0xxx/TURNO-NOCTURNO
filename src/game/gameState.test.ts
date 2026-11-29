@@ -8,6 +8,7 @@ import {
   MUSIC_BOX_COOLDOWN_SECONDS,
   MUSIC_BOX_DURATION_SECONDS,
   NIGHT_INTRO_DURATION_SECONDS,
+  QUALITY_PRESETS,
   VENT_TOGGLE_COOLDOWN_SECONDS,
   activateMusicBox,
   applySwipeDeltaToYaw,
@@ -30,14 +31,20 @@ import {
   triggerJumpscareDefeat,
 } from './gameState';
 import {
+  AdaptiveResolutionController,
+  computeEffectivePixelRatio,
+} from './performance';
+import {
   TOTAL_NIGHTS,
   advanceProgressOnNightWin,
   createDefaultProgress,
   getNightAggressivenessProfile,
   hasSavedProgress,
   loadSavedProgress,
+  loadSavedQuality,
   resetCampaignProgress,
   saveCampaignProgress,
+  saveGraphicsQuality,
 } from './progression';
 import {
   BUILDING_MAP_CONFIG,
@@ -744,6 +751,155 @@ test('5-night campaign accelerates clock (~5.5 min/night), scales aggressiveness
   assert.equal(defeated.lastSnapshot?.attackerName, 'Umbra-11');
   assert.equal(defeated.lastSnapshot?.attackerVariant, 'umbra');
 });
+
+test('AdaptiveResolutionController scales DPR down on sustained low FPS and recovers smoothly', () => {
+  const ctrl = new AdaptiveResolutionController();
+  assert.equal(ctrl.getScale(), 1.0);
+
+  // Software WebGL must stay untouched at scale 1.0
+  for (let i = 0; i < 60; i += 1) {
+    const sw = ctrl.recordFrame(0.05, 'medium', true);
+    assert.equal(sw.changed, false);
+  }
+  assert.equal(ctrl.getScale(), 1.0);
+
+  // Feed 30 FPS frames (~0.0333s) for ~2.5s -> triggers step-down below 48 FPS threshold
+  let dropped = false;
+  for (let i = 0; i < 80; i += 1) {
+    const res = ctrl.recordFrame(1 / 30, 'medium', false);
+    if (res.changed) {
+      dropped = true;
+      assert.ok(res.scale < 1.0 && res.scale >= 0.72);
+      break;
+    }
+  }
+  assert.equal(dropped, true);
+  const loweredScale = ctrl.getScale();
+
+  // Feed 60 FPS frames (~0.0166s) for 5 seconds -> recovers scale upward cleanly
+  let recovered = false;
+  for (let i = 0; i < 320; i += 1) {
+    const res = ctrl.recordFrame(1 / 60, 'medium', false);
+    if (res.changed) {
+      recovered = true;
+      assert.ok(res.scale > loweredScale && res.scale <= 1.0);
+      break;
+    }
+  }
+  assert.equal(recovered, true);
+
+  // computeEffectivePixelRatio caps cleanly and respects software GL
+  assert.equal(
+    computeEffectivePixelRatio({
+      devicePixelRatio: 3,
+      maxPresetPixelRatio: QUALITY_PRESETS.low.maxPixelRatio,
+      resolutionScale: 0.8,
+      isSoftwareGl: false,
+    }),
+    0.72,
+  );
+  assert.equal(
+    computeEffectivePixelRatio({
+      devicePixelRatio: 3,
+      maxPresetPixelRatio: 2.0,
+      resolutionScale: 0.75,
+      isSoftwareGl: true,
+    }),
+    1,
+  );
+});
+
+test('graphics quality presets scale features and persist across sessions', () => {
+  assert.equal(QUALITY_PRESETS.low.shadowsEnabled, false);
+  assert.equal(QUALITY_PRESETS.low.postProcessingEnabled, false);
+  assert.equal(QUALITY_PRESETS.low.dustEnabled, false);
+  assert.equal(QUALITY_PRESETS.low.anisotropyCap, 1);
+
+  assert.equal(QUALITY_PRESETS.medium.shadowsEnabled, true);
+  assert.equal(QUALITY_PRESETS.medium.postProcessingEnabled, true);
+  assert.equal(QUALITY_PRESETS.medium.bloomEnabled, false);
+  assert.equal(QUALITY_PRESETS.medium.anisotropyCap, 4);
+
+  assert.equal(QUALITY_PRESETS.high.bloomEnabled, true);
+  assert.equal(QUALITY_PRESETS.high.antialias, true);
+  assert.equal(QUALITY_PRESETS.high.anisotropyCap, 8);
+
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k) => store.get(k) ?? null,
+    key: (idx) => Array.from(store.keys())[idx] ?? null,
+    removeItem: (k) => {
+      store.delete(k);
+    },
+    setItem: (k, v) => {
+      store.set(k, v);
+    },
+  };
+
+  assert.equal(loadSavedQuality('medium', mockStorage), 'medium');
+  saveGraphicsQuality('low', mockStorage);
+  assert.equal(loadSavedQuality('high', mockStorage), 'low');
+  store.set('turno_nocturno_quality_v1', 'invalid_preset');
+  assert.equal(loadSavedQuality('high', mockStorage), 'high');
+});
+
+test('anyAttacking blocks simultaneous double jumpscare and blocked vent crawler stays blocked on congestion', () => {
+  const state = createInitialGameState({ autostart: true });
+
+  // 1. Agent at open door must NOT start a second jumpscare if another animatronic is already attacking
+  const secondThreat = new NodeAnimatronicAgent({ aggressiveness: 20, startRoom: 'CAM_2B' });
+  secondThreat.currentRoom = 'CAM_2B';
+  secondThreat.mode = 'at_door';
+  secondThreat.doorSide = 'left';
+  secondThreat.waitTimer = 0.02;
+
+  secondThreat.update(0.05, state, {
+    occupiedRooms: new Set(['CAM_2B']),
+    ventBusy: false,
+    anyAttacking: true,
+  });
+  assert.notEqual(secondThreat.mode, 'attacking');
+  assert.equal(secondThreat.consumeCue(), null);
+
+  // 2. Vent crawler already blocked by sealed duct stays in vent waiting safely instead of flipping to attack
+  // when all neighboring rooms are temporarily occupied
+  const sealedState = toggleVentSeal(state, 'left');
+  const blockedCrawler = new NodeAnimatronicAgent({
+    id: 'vesper_04',
+    name: 'Vesper-04',
+    role: 'vent',
+    aggressiveness: 16,
+    startRoom: 'CAM_4A',
+  });
+  blockedCrawler.currentRoom = 'CAM_4A';
+  blockedCrawler.mode = 'in_vent';
+  blockedCrawler.ventBranch = 'left';
+  blockedCrawler.ventProgress = 0.995;
+
+  // All neighbors of CAM_4A (CAM_3B, CAM_2B) are occupied
+  blockedCrawler.update(0.05, sealedState, {
+    occupiedRooms: new Set(['CAM_4A', 'CAM_3B', 'CAM_2B']),
+    ventBusy: true,
+    anyAttacking: false,
+  });
+  assert.equal(blockedCrawler.consumeCue()?.kind, 'vent_blocked');
+  assert.equal(blockedCrawler.mode, 'in_vent');
+
+  // Even if the player later unseals the vent on a subsequent frame while neighbors remain congested,
+  // an already-blocked crawler must NEVER flip back to attacking!
+  const unsealedLater = createInitialGameState({ autostart: true });
+  blockedCrawler.update(0.05, unsealedLater, {
+    occupiedRooms: new Set(['CAM_4A', 'CAM_3B', 'CAM_2B']),
+    ventBusy: true,
+    anyAttacking: false,
+  });
+  assert.notEqual(blockedCrawler.mode, 'attacking');
+});
+
 
 
 

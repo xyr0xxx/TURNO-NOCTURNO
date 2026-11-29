@@ -433,19 +433,19 @@ export function GameHUD({
       )}
 
       {/* BOTTOM BAR: Power & Heat left | Monitor + Music Box center | Vent Duct Seals + Minimap right */}
-      <div className="relative z-10 flex items-end justify-between gap-2">
-        <div className="flex items-end gap-1.5 sm:gap-2">
-          <div className="bg-[#090b0f]/85 border border-[#2b303a] px-2.5 py-1.5 rounded">
+      <div className="relative z-10 flex items-end justify-between gap-1.5 sm:gap-2 min-w-0">
+        <div className="flex items-end gap-1.5 shrink-0">
+          <div className="bg-[#090b0f]/85 border border-[#2b303a] px-2 sm:px-2.5 py-1.5 rounded">
             <div className="text-[9px] font-mono tracking-wider text-[#98a0ad] uppercase">
               Energía
             </div>
-            <div className="text-xs sm:text-sm font-mono font-extrabold text-[#5ee68e] tracking-wider whitespace-nowrap">
+            <div className="text-xs font-mono font-extrabold text-[#5ee68e] tracking-wider whitespace-nowrap">
               ∞ ILIMITADA
             </div>
           </div>
 
           <div
-            className={`bg-[#090b0f]/85 border px-2.5 py-1.5 rounded min-w-[104px] sm:min-w-[116px] ${
+            className={`bg-[#090b0f]/85 border px-2 sm:px-2.5 py-1.5 rounded min-w-[92px] sm:min-w-[100px] ${
               hud.overheatLockout
                 ? 'border-[#ef4444]'
                 : hud.doorOverheat >= 70
@@ -484,7 +484,7 @@ export function GameHUD({
 
         {/* Center action strip: Monitor CCTV + Sound Lure (Music Box) */}
         {!isAttacking && (
-          <div className="pointer-events-auto flex items-end gap-1.5 sm:gap-2">
+          <div className="pointer-events-auto flex items-end gap-1.5 shrink-0">
             <button
               type="button"
               tabIndex={-1}
@@ -494,7 +494,7 @@ export function GameHUD({
               }}
               aria-label={hud.monitorOpen ? 'Cerrar monitor de cámaras' : 'Abrir monitor de cámaras'}
               aria-pressed={hud.monitorOpen}
-              className={`h-11 px-3 sm:px-5 rounded border font-mono text-[11px] sm:text-xs font-bold tracking-[0.14em] uppercase transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+              className={`h-11 px-2.5 sm:px-3.5 rounded border font-mono text-[11px] font-bold tracking-[0.12em] uppercase transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                 hud.monitorOpen
                   ? 'bg-[#1c3324] border-[#4be38e] text-[#d5f5df]'
                   : 'bg-[#12161d]/90 border-[#424b59] hover:border-[#c98b32] text-[#e5e2d8]'
@@ -516,7 +516,7 @@ export function GameHUD({
               }}
               aria-label="Activar señuelo caja de música"
               aria-disabled={musicActive || musicRecharging}
-              className={`relative overflow-hidden h-11 min-w-[122px] sm:min-w-[138px] px-2.5 rounded border font-mono uppercase transition-colors cursor-pointer flex flex-col items-center justify-center ${
+              className={`relative overflow-hidden h-11 min-w-[116px] sm:min-w-[126px] px-2 rounded border font-mono uppercase transition-colors cursor-pointer flex flex-col items-center justify-center ${
                 musicActive
                   ? 'bg-[#2b240c] border-[#facc15] text-[#fef08a]'
                   : musicRecharging
@@ -554,7 +554,7 @@ export function GameHUD({
         )}
 
         {/* Right column: Vent Duct Seal Switches + Interactive 8-Room Connected Minimap */}
-        <div className="flex flex-col items-end gap-1.5">
+        <div className="flex flex-col items-end gap-1.5 shrink-0">
           {!isAttacking && (
             <div
               className="pointer-events-auto flex items-center gap-1 bg-[#090b0f]/88 border border-[#2b303a] p-1 rounded"
@@ -579,7 +579,7 @@ export function GameHUD({
                         : 'Sellar ducto de ventilación derecho'
                     }
                     aria-pressed={isSealed}
-                    className={`h-11 min-w-[74px] sm:min-w-[82px] px-2 rounded border font-mono uppercase transition-colors cursor-pointer flex flex-col items-center justify-center ${
+                    className={`h-11 min-w-[70px] sm:min-w-[76px] px-2 rounded border font-mono uppercase transition-colors cursor-pointer flex flex-col items-center justify-center ${
                       isSealed
                         ? 'bg-[#113d28] border-[#34d399] text-[#d1fae5]'
                         : hasAlert
@@ -601,7 +601,7 @@ export function GameHUD({
 
           {hud.monitorOpen && (
             <div
-              className="pointer-events-auto relative w-[238px] h-[156px] sm:w-[274px] sm:h-[180px] bg-[#060d09]/92 border-2 border-[#2f5b3d] rounded p-1.5 shadow-2xl"
+              className="pointer-events-auto relative w-[224px] h-[148px] md:w-[264px] md:h-[172px] bg-[#060d09]/92 border-2 border-[#2f5b3d] rounded p-1.5 shadow-2xl"
               role="group"
               aria-label="Minimapa de cámaras conectadas"
             >

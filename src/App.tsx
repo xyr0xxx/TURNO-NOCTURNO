@@ -5,7 +5,7 @@ import { NightIntroOverlay } from './components/NightIntroOverlay';
 import { StatusModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { createInitialGameState, toHudSnapshot } from './game/gameState';
-import { hasSavedProgress, loadSavedProgress } from './game/progression';
+import { hasSavedProgress, loadSavedProgress, loadSavedQuality } from './game/progression';
 import type { GraphicsQuality, HudSnapshot } from './game/types';
 
 function detectDefaultQuality(): GraphicsQuality {
@@ -21,7 +21,7 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('autostart') === '1';
   }, []);
 
-  const initialQuality = useMemo(() => detectDefaultQuality(), []);
+  const initialQuality = useMemo(() => loadSavedQuality(detectDefaultQuality()), []);
   const controllerRef = useRef<GameControllerHandle | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(() => {

@@ -132,3 +132,43 @@ export function resetCampaignProgress(
 ): SavedCampaignProgress {
   return saveCampaignProgress(createDefaultProgress(), storage);
 }
+
+export const QUALITY_STORAGE_KEY = 'turno_nocturno_quality_v1';
+
+export function loadSavedQuality(
+  fallback: 'low' | 'medium' | 'high',
+  storage?: Pick<Storage, 'getItem'> | null,
+): 'low' | 'medium' | 'high' {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== 'undefined'
+          ? window.localStorage
+          : null;
+    const raw = target?.getItem(QUALITY_STORAGE_KEY);
+    if (raw === 'low' || raw === 'medium' || raw === 'high') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return fallback;
+}
+
+export function saveGraphicsQuality(
+  quality: 'low' | 'medium' | 'high',
+  storage?: Pick<Storage, 'setItem'> | null,
+): void {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== 'undefined'
+          ? window.localStorage
+          : null;
+    target?.setItem(QUALITY_STORAGE_KEY, quality);
+  } catch {
+    // Ignore storage write errors
+  }
+}

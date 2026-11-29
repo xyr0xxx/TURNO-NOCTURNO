@@ -4,11 +4,17 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { AnimatronicRig } from './animatronicModel';
+import { AnimatronicRig, SharedAnimatronicAssets } from './animatronicModel';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import { QUALITY_PRESETS, dampValue } from './gameState';
+import { computeEffectivePixelRatio } from './performance';
 import type { AnimatronicVisualState } from './ai';
-import type { AnimatronicVariant, DoorSide, GraphicsQuality, OfficeSystemsState } from './types';
+import type {
+  AnimatronicVariant,
+  DoorSide,
+  GraphicsQuality,
+  OfficeSystemsState,
+} from './types';
 
 export type InteractiveTargetKind =
   | 'door-left'
@@ -134,8 +140,11 @@ export class OfficeSceneManager {
   readonly interactables: THREE.Object3D[] = [];
 
   private readonly textures: ProceduralTextureSet;
+  private readonly sharedRigAssets: SharedAnimatronicAssets;
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
+  private readonly geoCache = new Map<string, THREE.BufferGeometry>();
+  private readonly matCache = new Map<string, THREE.Material>();
   private readonly envRT: THREE.WebGLRenderTarget;
 
   private composer: EffectComposer | null = null;
@@ -143,12 +152,15 @@ export class OfficeSceneManager {
   private postPass: ShaderPass | null = null;
   private postEnabled = true;
   private glitchBurst = 0;
+  private currentQuality: GraphicsQuality;
+  private resolutionScale = 1.0;
 
   // Dynamic animated meshes & lights
   private fanBladesGroup!: THREE.Group;
   private ventTurbineGroup!: THREE.Group;
   private leftDoorGroup!: THREE.Group;
   private rightDoorGroup!: THREE.Group;
+  private dustPoints!: THREE.Points;
   private leftDoorClosedAmt = 0;
   private rightDoorClosedAmt = 0;
 
@@ -160,12 +172,7 @@ export class OfficeSceneManager {
   private jumpscareLight!: THREE.PointLight;
   private leftHallLight!: THREE.SpotLight;
   private rightHallLight!: THREE.SpotLight;
-  private stageLight!: THREE.SpotLight;
-  private diningLight!: THREE.PointLight;
-  private kitchenLight!: THREE.PointLight;
-  private storageLight!: THREE.PointLight;
-  private ventLight!: THREE.PointLight;
-  private bathLight!: THREE.PointLight;
+  private cctvRoomLight!: THREE.PointLight;
 
   private leftDoorBtnMat!: THREE.MeshStandardMaterial;
   private leftLightBtnMat!: THREE.MeshStandardMaterial;
@@ -190,6 +197,7 @@ export class OfficeSceneManager {
 
   constructor(container: HTMLElement, initialQuality: GraphicsQuality) {
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.currentQuality = initialQuality;
     const preset = QUALITY_PRESETS[initialQuality];
 
     this.renderer = new THREE.WebGLRenderer({
@@ -199,11 +207,17 @@ export class OfficeSceneManager {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio),
-    );
+    const initialDpr = computeEffectivePixelRatio({
+      devicePixelRatio: window.devicePixelRatio || 1,
+      maxPresetPixelRatio: preset.maxPixelRatio,
+      resolutionScale: this.resolutionScale,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+    this.renderer.setPixelRatio(initialDpr);
     this.renderer.setSize(container.clientWidth || 800, container.clientHeight || 450);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && preset.shadowsEnabled;
+    const shadowsActive = !this.isSoftwareGl && preset.shadowsEnabled;
+    this.renderer.shadowMap.enabled = shadowsActive;
+    this.renderer.shadowMap.autoUpdate = shadowsActive;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -220,21 +234,71 @@ export class OfficeSceneManager {
     pmrem.dispose();
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.textures = createProceduralTextures(maxAniso);
+    this.textures = createProceduralTextures(Math.min(maxAniso, preset.anisotropyCap));
+    this.sharedRigAssets = new SharedAnimatronicAssets(this.textures);
 
-    this.buildLighting(preset.shadowMapSize);
+    this.buildLighting(preset.shadowMapSize, shadowsActive);
     this.buildOfficeArchitecture();
     this.buildDeskAndProps();
     this.buildChair();
-    this.buildDustParticles();
+    this.buildDustParticles(preset.dustEnabled);
     this.buildAllEightRooms();
 
     const variants: AnimatronicVariant[] = ['corvus', 'vesper', 'umbra', 'skitter', 'lumen'];
     for (const variant of variants) {
-      const rig = new AnimatronicRig(this.textures, variant);
+      const rig = new AnimatronicRig(this.textures, variant, this.sharedRigAssets);
       this.animatronicRigs.set(variant, rig);
       this.scene.add(rig.root);
     }
+  }
+
+  private getBoxGeo(w: number, h: number, d: number): THREE.BoxGeometry {
+    const key = `box:${w}:${h}:${d}`;
+    let geo = this.geoCache.get(key) as THREE.BoxGeometry | undefined;
+    if (!geo) {
+      geo = new THREE.BoxGeometry(w, h, d);
+      this.geoCache.set(key, geo);
+    }
+    return geo;
+  }
+
+  private getCylGeo(rt: number, rb: number, h: number, segs: number): THREE.CylinderGeometry {
+    const key = `cyl:${rt}:${rb}:${h}:${segs}`;
+    let geo = this.geoCache.get(key) as THREE.CylinderGeometry | undefined;
+    if (!geo) {
+      geo = new THREE.CylinderGeometry(rt, rb, h, segs);
+      this.geoCache.set(key, geo);
+    }
+    return geo;
+  }
+
+  private getSphereGeo(r: number, ws: number, hs: number): THREE.SphereGeometry {
+    const key = `sph:${r}:${ws}:${hs}`;
+    let geo = this.geoCache.get(key) as THREE.SphereGeometry | undefined;
+    if (!geo) {
+      geo = new THREE.SphereGeometry(r, ws, hs);
+      this.geoCache.set(key, geo);
+    }
+    return geo;
+  }
+
+  private getPlaneGeo(w: number, h: number): THREE.PlaneGeometry {
+    const key = `pln:${w}:${h}`;
+    let geo = this.geoCache.get(key) as THREE.PlaneGeometry | undefined;
+    if (!geo) {
+      geo = new THREE.PlaneGeometry(w, h);
+      this.geoCache.set(key, geo);
+    }
+    return geo;
+  }
+
+  private getSharedMat<T extends THREE.Material>(key: string, factory: () => T): T {
+    let mat = this.matCache.get(key) as T | undefined;
+    if (!mat) {
+      mat = factory();
+      this.matCache.set(key, mat);
+    }
+    return mat;
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -259,6 +323,7 @@ export class OfficeSceneManager {
     const w = this.renderer.domElement.clientWidth || window.innerWidth;
     const h = this.renderer.domElement.clientHeight || window.innerHeight;
     this.composer = new EffectComposer(this.renderer);
+    this.composer.setPixelRatio(this.renderer.getPixelRatio());
     this.composer.addPass(new RenderPass(this.scene, camera));
 
     this.bloomPass = new UnrealBloomPass(
@@ -275,17 +340,48 @@ export class OfficeSceneManager {
     this.composer.setSize(w, h);
   }
 
+  private syncPixelRatioAndSize(): void {
+    const preset = QUALITY_PRESETS[this.currentQuality];
+    const dpr = computeEffectivePixelRatio({
+      devicePixelRatio: window.devicePixelRatio || 1,
+      maxPresetPixelRatio: preset.maxPixelRatio,
+      resolutionScale: this.resolutionScale,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+    this.renderer.setPixelRatio(dpr);
+    this.composer?.setPixelRatio(dpr);
+    const w = this.renderer.domElement.parentElement?.clientWidth || window.innerWidth;
+    const h = this.renderer.domElement.parentElement?.clientHeight || window.innerHeight;
+    this.resize(w, h);
+  }
+
+  setResolutionScale(scale: number): void {
+    const next = Math.max(0.65, Math.min(1.0, scale));
+    if (Math.abs(next - this.resolutionScale) < 0.005) return;
+    this.resolutionScale = next;
+    this.syncPixelRatioAndSize();
+  }
+
   applyQuality(quality: GraphicsQuality): void {
+    this.currentQuality = quality;
+    this.resolutionScale = 1.0;
     const preset = QUALITY_PRESETS[quality];
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio),
-    );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && preset.shadowsEnabled;
+    const shadowsActive = !this.isSoftwareGl && preset.shadowsEnabled;
+
+    this.renderer.shadowMap.enabled = shadowsActive;
+    this.renderer.shadowMap.autoUpdate = shadowsActive;
+    this.officeKeySpot.castShadow = shadowsActive;
     if (this.officeKeySpot.shadow.mapSize.width !== preset.shadowMapSize) {
       this.officeKeySpot.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
       this.officeKeySpot.shadow.map?.dispose();
       this.officeKeySpot.shadow.map = null;
     }
+
+    this.textures.setAnisotropy(preset.anisotropyCap);
+    if (this.dustPoints) {
+      this.dustPoints.visible = preset.dustEnabled;
+    }
+
     this.postEnabled = !this.isSoftwareGl && preset.postProcessingEnabled;
     if (this.bloomPass) {
       this.bloomPass.enabled = !this.isSoftwareGl && preset.bloomEnabled;
@@ -293,9 +389,7 @@ export class OfficeSceneManager {
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.density = preset.fogDensity;
     }
-    const w = this.renderer.domElement.parentElement?.clientWidth || window.innerWidth;
-    const h = this.renderer.domElement.parentElement?.clientHeight || window.innerHeight;
-    this.resize(w, h);
+    this.syncPixelRatioAndSize();
   }
 
   resize(width: number, height: number): void {
@@ -306,7 +400,7 @@ export class OfficeSceneManager {
     this.bloomPass?.resolution.set(Math.floor(safeW / 2), Math.floor(safeH / 2));
   }
 
-  private buildLighting(shadowSize: number): void {
+  private buildLighting(shadowSize: number, shadowsActive: boolean): void {
     this.hemiLight = new THREE.HemisphereLight(0x243852, 0x0d0a08, 0.0);
     this.scene.add(this.hemiLight);
 
@@ -314,7 +408,7 @@ export class OfficeSceneManager {
     this.officeKeySpot = new THREE.SpotLight(0xffcb8c, 1.55, 3.25, Math.PI / 3.1, 0.72, 1.85);
     this.officeKeySpot.position.set(0.22, 2.78, -0.68);
     this.officeKeySpot.target.position.set(0, 0.65, -1.32);
-    this.officeKeySpot.castShadow = true;
+    this.officeKeySpot.castShadow = shadowsActive;
     this.officeKeySpot.shadow.mapSize.set(shadowSize, shadowSize);
     this.officeKeySpot.shadow.camera.near = 0.25;
     this.officeKeySpot.shadow.camera.far = 5.4;
@@ -354,32 +448,10 @@ export class OfficeSceneManager {
     this.scene.add(this.rightHallLight.target);
     this.scene.add(this.rightHallLight);
 
-    // Room-specific atmospheric lights (active while inspecting CCTV cameras)
-    this.stageLight = new THREE.SpotLight(0xd47cff, 2.8, 10, Math.PI / 3.2, 0.65, 1.4);
-    this.stageLight.position.set(0, 2.9, -8.5);
-    this.stageLight.target.position.set(0, 0.7, -10.8);
-    this.scene.add(this.stageLight.target);
-    this.scene.add(this.stageLight);
-
-    this.diningLight = new THREE.PointLight(0xffb56b, 1.45, 9.5, 1.5);
-    this.diningLight.position.set(0, 2.75, -5.2);
-    this.scene.add(this.diningLight);
-
-    this.kitchenLight = new THREE.PointLight(0xd6f0ff, 1.55, 8.0, 1.6);
-    this.kitchenLight.position.set(6.7, 2.75, -5.7);
-    this.scene.add(this.kitchenLight);
-
-    this.storageLight = new THREE.PointLight(0xffaa52, 1.4, 8.0, 1.6);
-    this.storageLight.position.set(-6.6, 2.35, -5.4);
-    this.scene.add(this.storageLight);
-
-    this.ventLight = new THREE.PointLight(0x4f99d9, 1.35, 7.5, 1.5);
-    this.ventLight.position.set(-6.6, 1.65, -0.6);
-    this.scene.add(this.ventLight);
-
-    this.bathLight = new THREE.PointLight(0xc2e6dd, 1.45, 8.0, 1.6);
-    this.bathLight.position.set(6.7, 2.75, -1.1);
-    this.scene.add(this.bathLight);
+    // Luz dinamica unica compartida para todas las camaras CCTV (optimizacion shader Android)
+    this.cctvRoomLight = new THREE.PointLight(0xffb56b, 0, 10.5, 1.5);
+    this.cctvRoomLight.position.set(0, 2.75, -5.2);
+    this.scene.add(this.cctvRoomLight);
   }
 
   private buildOfficeArchitecture(): void {
@@ -393,7 +465,7 @@ export class OfficeSceneManager {
       }),
     );
 
-    const wallMat = this.trackMat(
+    const wallMat = this.getSharedMat('wallMat', () =>
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: this.textures.wallColor,
@@ -404,11 +476,12 @@ export class OfficeSceneManager {
       }),
     );
 
-    const ceilingMat = this.trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.9, metalness: 0.08 }),
+    const ceilingMat = this.getSharedMat(
+      'ceilingMat',
+      () => new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.9, metalness: 0.08 }),
     );
 
-    const steelMat = this.trackMat(
+    const steelMat = this.getSharedMat('steelMat', () =>
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: this.textures.metalColor,
@@ -418,8 +491,9 @@ export class OfficeSceneManager {
       }),
     );
 
-    const darkFrameMat = this.trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.48, metalness: 0.72 }),
+    const darkFrameMat = this.getSharedMat(
+      'darkFrameMat',
+      () => new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.48, metalness: 0.72 }),
     );
 
     const glassMat = this.trackMat(
@@ -444,7 +518,7 @@ export class OfficeSceneManager {
         color: 0x020305,
       }),
     );
-    const veilGeo = this.trackGeo(new THREE.PlaneGeometry(3.2, 3.08));
+    const veilGeo = this.getPlaneGeo(3.2, 3.08);
     this.leftDarknessVeil = new THREE.Mesh(veilGeo, this.leftVeilMat);
     this.leftDarknessVeil.position.set(-2.7, 1.54, -0.8);
     this.leftDarknessVeil.rotation.y = Math.PI / 2;
@@ -456,42 +530,42 @@ export class OfficeSceneManager {
     this.scene.add(this.rightDarknessVeil);
 
     // Continuous building floor & ceiling spanning all 8 rooms + office
-    const floor = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(20, 18)), floorMat);
+    const floor = new THREE.Mesh(this.getPlaneGeo(20, 18), floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.position.set(0, 0, -4.6);
     floor.receiveShadow = true;
     this.scene.add(floor);
 
-    const ceiling = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(20, 18)), ceilingMat);
+    const ceiling = new THREE.Mesh(this.getPlaneGeo(20, 18), ceilingMat);
     ceiling.rotation.x = Math.PI / 2;
     ceiling.position.set(0, 3.1, -4.6);
     this.scene.add(ceiling);
 
     // Front wall (z = -2.2) & Back wall (z = +2.4) of Office
-    const frontWall = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(5.2, 3.1, 0.16)), wallMat);
+    const officeWallGeo = this.getBoxGeo(5.2, 3.1, 0.16);
+    const frontWall = new THREE.Mesh(officeWallGeo, wallMat);
     frontWall.position.set(0, 1.55, -2.2);
     frontWall.receiveShadow = true;
     this.scene.add(frontWall);
 
-    const backWall = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(5.2, 3.1, 0.16)), wallMat);
+    const backWall = new THREE.Mesh(officeWallGeo, wallMat);
     backWall.position.set(0, 1.55, 2.4);
     this.scene.add(backWall);
 
     this.buildSideWallWithDoorAndWindow('left', -2.6, wallMat, darkFrameMat, glassMat, steelMat);
     this.buildSideWallWithDoorAndWindow('right', 2.6, wallMat, darkFrameMat, glassMat, steelMat);
 
-    // Office Vent Grille on left-rear wall connecting to CAM_4A
-    const ventGrille = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.06, 0.54, 0.72)),
-      this.trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0xffffff,
-          map: this.textures.ventColor,
-          roughness: 0.45,
-          metalness: 0.68,
-        }),
-      ),
+    const ventMat = this.getSharedMat('ventMat', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: this.textures.ventColor,
+        roughness: 0.44,
+        metalness: 0.72,
+      }),
     );
+
+    // Office Vent Grille on left-rear wall connecting to CAM_4A
+    const ventGrille = new THREE.Mesh(this.getBoxGeo(0.06, 0.54, 0.72), ventMat);
     ventGrille.position.set(-2.5, 0.55, 1.45);
     this.scene.add(ventGrille);
 
@@ -499,21 +573,25 @@ export class OfficeSceneManager {
     const ventVoidMat = this.trackMat(
       new THREE.MeshStandardMaterial({ color: 0x050608, roughness: 0.95, metalness: 0.1 }),
     );
+    const frameGeo = this.getBoxGeo(0.68, 0.48, 0.08);
+    const recessGeo = this.getBoxGeo(0.56, 0.36, 0.09);
+    const slatGeo = this.getBoxGeo(0.54, 0.025, 0.03);
+    const shutterGeo = this.getBoxGeo(0.56, 0.36, 0.035);
+    const beaconGeo = this.getSphereGeo(0.042, 10, 8);
     for (const side of ['left', 'right'] as const) {
       const vx = side === 'left' ? -2.02 : 2.02;
       const ductGroup = new THREE.Group();
       ductGroup.position.set(vx, 2.52, -2.09);
 
-      const frame = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.68, 0.48, 0.08)), darkFrameMat);
+      const frame = new THREE.Mesh(frameGeo, darkFrameMat);
       frame.userData.interactiveKind = (side === 'left' ? 'vent-left' : 'vent-right') as InteractiveTargetKind;
       ductGroup.add(frame);
       this.interactables.push(frame);
 
-      const recess = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.56, 0.36, 0.09)), ventVoidMat);
+      const recess = new THREE.Mesh(recessGeo, ventVoidMat);
       recess.position.z = 0.005;
       ductGroup.add(recess);
 
-      const slatGeo = this.trackGeo(new THREE.BoxGeometry(0.54, 0.025, 0.03));
       for (const sy of [-0.11, -0.04, 0.03, 0.1]) {
         const slat = new THREE.Mesh(slatGeo, steelMat);
         slat.position.set(0, sy, 0.042);
@@ -521,7 +599,7 @@ export class OfficeSceneManager {
         ductGroup.add(slat);
       }
 
-      const shutter = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.56, 0.36, 0.035)), steelMat);
+      const shutter = new THREE.Mesh(shutterGeo, steelMat);
       shutter.position.set(0, 0.38, 0.055);
       shutter.userData.interactiveKind = (side === 'left' ? 'vent-left' : 'vent-right') as InteractiveTargetKind;
       ductGroup.add(shutter);
@@ -535,7 +613,7 @@ export class OfficeSceneManager {
           roughness: 0.25,
         }),
       );
-      const beacon = new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.042, 10, 8)), beaconMat);
+      const beacon = new THREE.Mesh(beaconGeo, beaconMat);
       beacon.position.set(0, -0.26, 0.055);
       ductGroup.add(beacon);
 
@@ -551,14 +629,14 @@ export class OfficeSceneManager {
 
     // Office Posters
     const poster1 = new THREE.Mesh(
-      this.trackGeo(new THREE.PlaneGeometry(0.88, 1.16)),
+      this.getPlaneGeo(0.88, 1.16),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, map: this.textures.posterCelebrate, roughness: 0.65 })),
     );
     poster1.position.set(-1.35, 1.72, -2.11);
     this.scene.add(poster1);
 
     const poster2 = new THREE.Mesh(
-      this.trackGeo(new THREE.PlaneGeometry(0.68, 0.85)),
+      this.getPlaneGeo(0.68, 0.85),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, map: this.textures.posterRules, roughness: 0.72 })),
     );
     poster2.position.set(1.18, 1.78, -2.11);
@@ -567,14 +645,13 @@ export class OfficeSceneManager {
     // Breaker box & vertical conduit clear of poster
     const breakerGroup = new THREE.Group();
     breakerGroup.position.set(2.02, 0.92, -2.08);
-    const boxBody = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.42, 0.56, 0.12)), darkFrameMat);
-    boxBody.castShadow = true;
+    const boxBody = new THREE.Mesh(this.getBoxGeo(0.42, 0.56, 0.12), darkFrameMat);
     breakerGroup.add(boxBody);
-    const conduit = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.028, 0.028, 2.0, 10)), darkFrameMat);
+    const conduit = new THREE.Mesh(this.getCylGeo(0.028, 0.028, 2.0, 10), darkFrameMat);
     conduit.position.set(0, 1.1, -0.02);
     breakerGroup.add(conduit);
     const statusLed = new THREE.Mesh(
-      this.trackGeo(new THREE.SphereGeometry(0.018, 8, 8)),
+      this.getSphereGeo(0.018, 8, 8),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0x38d97c, emissive: 0x38d97c, emissiveIntensity: 1.8 })),
     );
     statusLed.position.set(0.12, 0.18, 0.065);
@@ -613,36 +690,36 @@ export class OfficeSceneManager {
     const sign = side === 'left' ? -1 : 1;
     const innerFaceX = wallX - sign * 0.1;
 
-    const frontPillar = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 3.1, 0.28)), wallMat);
+    const frontPillar = new THREE.Mesh(this.getBoxGeo(0.16, 3.1, 0.28), wallMat);
     frontPillar.position.set(wallX, 1.55, -2.06);
     this.scene.add(frontPillar);
 
-    const underWindow = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 0.95, 0.96)), wallMat);
+    const underWindow = new THREE.Mesh(this.getBoxGeo(0.16, 0.95, 0.96), wallMat);
     underWindow.position.set(wallX, 0.475, -1.47);
     this.scene.add(underWindow);
 
-    const aboveWindow = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 0.85, 0.96)), wallMat);
+    const aboveWindow = new THREE.Mesh(this.getBoxGeo(0.16, 0.85, 0.96), wallMat);
     aboveWindow.position.set(wallX, 2.675, -1.47);
     this.scene.add(aboveWindow);
 
-    const windowGlass = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(0.9, 1.26)), glassMat);
+    const windowGlass = new THREE.Mesh(this.getPlaneGeo(0.9, 1.26), glassMat);
     windowGlass.rotation.y = side === 'left' ? Math.PI / 2 : -Math.PI / 2;
     windowGlass.position.set(wallX, 1.6, -1.47);
     this.scene.add(windowGlass);
 
-    const sill = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.24, 0.06, 0.98)), frameMat);
+    const sill = new THREE.Mesh(this.getBoxGeo(0.24, 0.06, 0.98), frameMat);
     sill.position.set(wallX, 0.95, -1.47);
     this.scene.add(sill);
 
-    const midPillar = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.18, 3.1, 0.34)), wallMat);
+    const midPillar = new THREE.Mesh(this.getBoxGeo(0.18, 3.1, 0.34), wallMat);
     midPillar.position.set(wallX, 1.55, -0.84);
     this.scene.add(midPillar);
 
-    const doorHeader = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.18, 0.72, 1.12)), wallMat);
+    const doorHeader = new THREE.Mesh(this.getBoxGeo(0.18, 0.72, 1.12), wallMat);
     doorHeader.position.set(wallX, 2.74, -0.13);
     this.scene.add(doorHeader);
 
-    const jambGeo = this.trackGeo(new THREE.BoxGeometry(0.22, 2.4, 0.08));
+    const jambGeo = this.getBoxGeo(0.22, 2.4, 0.08);
     const jambFront = new THREE.Mesh(jambGeo, frameMat);
     jambFront.position.set(wallX, 1.2, -0.68);
     this.scene.add(jambFront);
@@ -650,18 +727,18 @@ export class OfficeSceneManager {
     jambBack.position.set(wallX, 1.2, 0.42);
     this.scene.add(jambBack);
 
-    const rearWall = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 3.1, 1.98)), wallMat);
+    const rearWall = new THREE.Mesh(this.getBoxGeo(0.16, 3.1, 1.98), wallMat);
     rearWall.position.set(wallX, 1.55, 1.41);
     this.scene.add(rearWall);
 
     const doorGroup = new THREE.Group();
     doorGroup.position.set(wallX - sign * 0.02, 2.38, -0.13);
-    const doorSlab = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.09, 2.38, 1.06)), steelMat);
+    const doorSlab = new THREE.Mesh(this.getBoxGeo(0.09, 2.38, 1.06), steelMat);
     doorSlab.position.y = 1.19;
     doorSlab.castShadow = true;
     doorSlab.receiveShadow = true;
     doorGroup.add(doorSlab);
-    const ribGeo = this.trackGeo(new THREE.BoxGeometry(0.12, 0.06, 1.02));
+    const ribGeo = this.getBoxGeo(0.12, 0.06, 1.02);
     for (const ry of [0.65, 1.25, 1.85]) {
       const rib = new THREE.Mesh(ribGeo, frameMat);
       rib.position.y = ry;
@@ -673,7 +750,7 @@ export class OfficeSceneManager {
 
     const panelGroup = new THREE.Group();
     panelGroup.position.set(innerFaceX, 1.22, -0.84);
-    const panelPlate = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.05, 0.42, 0.22)), frameMat);
+    const panelPlate = new THREE.Mesh(this.getBoxGeo(0.05, 0.42, 0.22), frameMat);
     panelGroup.add(panelPlate);
 
     const doorBtnMat = this.trackMat(
@@ -683,7 +760,7 @@ export class OfficeSceneManager {
       new THREE.MeshStandardMaterial({ color: 0xc2c6cf, emissive: 0x222630, emissiveIntensity: 0.6, roughness: 0.35 }),
     );
 
-    const btnGeo = this.trackGeo(new THREE.BoxGeometry(0.055, 0.12, 0.12));
+    const btnGeo = this.getBoxGeo(0.055, 0.12, 0.12);
     const doorBtn = new THREE.Mesh(btnGeo, doorBtnMat);
     doorBtn.position.set(-sign * 0.035, 0.09, 0);
     doorBtn.userData.interactiveKind = (side === 'left' ? 'door-left' : 'door-right') as InteractiveTargetKind;
@@ -825,17 +902,16 @@ export class OfficeSceneManager {
     const fanBlackMat = this.trackMat(
       new THREE.MeshStandardMaterial({ color: 0x181a1f, roughness: 0.36, metalness: 0.65 }),
     );
-    const fanBase = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 0.04, 16)), fanBlackMat);
+    const fanBase = new THREE.Mesh(this.getCylGeo(0.11, 0.14, 0.04, 16), fanBlackMat);
     fanBase.position.y = 0.02;
-    fanBase.castShadow = true;
     fanGroup.add(fanBase);
 
-    const fanNeck = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.022, 0.028, 0.18, 10)), fanBlackMat);
+    const fanNeck = new THREE.Mesh(this.getCylGeo(0.022, 0.028, 0.18, 10), fanBlackMat);
     fanNeck.position.set(0, 0.12, -0.02);
     fanNeck.rotation.x = 0.12;
     fanGroup.add(fanNeck);
 
-    const motor = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 0.14, 14)), fanBlackMat);
+    const motor = new THREE.Mesh(this.getCylGeo(0.055, 0.055, 0.14, 14), fanBlackMat);
     motor.rotation.x = Math.PI / 2;
     motor.position.set(0, 0.25, -0.02);
     fanGroup.add(motor);
@@ -850,11 +926,11 @@ export class OfficeSceneManager {
 
     this.fanBladesGroup = new THREE.Group();
     this.fanBladesGroup.position.set(0, 0.25, 0.042);
-    const hub = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.03, 0.03, 0.03, 12)), chromeMat);
+    const hub = new THREE.Mesh(this.getCylGeo(0.03, 0.03, 0.03, 12), chromeMat);
     hub.rotation.x = Math.PI / 2;
     this.fanBladesGroup.add(hub);
 
-    const bladeGeo = this.trackGeo(new THREE.BoxGeometry(0.045, 0.15, 0.006));
+    const bladeGeo = this.getBoxGeo(0.045, 0.15, 0.006);
     for (let i = 0; i < 4; i += 1) {
       const pivot = new THREE.Group();
       pivot.rotation.z = (i * Math.PI) / 2;
@@ -871,20 +947,19 @@ export class OfficeSceneManager {
     const cupGroup = new THREE.Group();
     cupGroup.position.set(0.04, 0.818, 0.18);
     const cupBody = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.052, 0.038, 0.15, 14)),
+      this.getCylGeo(0.052, 0.038, 0.15, 14),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0x9b2424, roughness: 0.45 })),
     );
     cupBody.position.y = 0.075;
-    cupBody.castShadow = true;
     cupGroup.add(cupBody);
     const cupLid = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.056, 0.054, 0.015, 14)),
+      this.getCylGeo(0.056, 0.054, 0.015, 14),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0xe6e1d6, roughness: 0.35 })),
     );
     cupLid.position.y = 0.152;
     cupGroup.add(cupLid);
     const straw = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.005, 0.005, 0.09, 8)),
+      this.getCylGeo(0.005, 0.005, 0.09, 8),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0xd94848, roughness: 0.3 })),
     );
     straw.position.set(0.012, 0.185, 0);
@@ -893,12 +968,13 @@ export class OfficeSceneManager {
     deskGroup.add(cupGroup);
 
     const paperMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0xd2cbb8, roughness: 0.88 }));
-    const sheet1 = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.22, 0.004, 0.28)), paperMat);
+    const sheetGeo = this.getBoxGeo(0.22, 0.004, 0.28);
+    const sheet1 = new THREE.Mesh(sheetGeo, paperMat);
     sheet1.position.set(-0.04, 0.822, -0.06);
     sheet1.rotation.y = 0.14;
     deskGroup.add(sheet1);
 
-    const sheet2 = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.22, 0.004, 0.28)), paperMat);
+    const sheet2 = new THREE.Mesh(sheetGeo, paperMat);
     sheet2.position.set(0.02, 0.827, -0.04);
     sheet2.rotation.y = -0.22;
     deskGroup.add(sheet2);
@@ -907,13 +983,13 @@ export class OfficeSceneManager {
     phoneGroup.position.set(0.84, 0.818, -0.04);
     phoneGroup.rotation.y = -0.35;
     const phoneBase = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.24, 0.06, 0.2)),
+      this.getBoxGeo(0.24, 0.06, 0.2),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.55 })),
     );
     phoneBase.position.y = 0.03;
     phoneGroup.add(phoneBase);
     const handset = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.06, 0.04, 0.21)),
+      this.getBoxGeo(0.06, 0.04, 0.21),
       this.trackMat(new THREE.MeshStandardMaterial({ color: 0x1a1c20, roughness: 0.45 })),
     );
     handset.position.set(-0.07, 0.075, 0);
@@ -930,32 +1006,34 @@ export class OfficeSceneManager {
     const leatherMat = this.trackMat(
       new THREE.MeshStandardMaterial({ color: 0x1d1a19, roughness: 0.68, metalness: 0.08 }),
     );
-    const frameMat = this.trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x2a2e35, roughness: 0.35, metalness: 0.78 }),
+    const frameMat = this.getSharedMat(
+      'darkFrameMat',
+      () => new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.48, metalness: 0.72 }),
     );
 
-    const stem = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.035, 0.045, 0.45, 10)), frameMat);
+    const stem = new THREE.Mesh(this.getCylGeo(0.035, 0.045, 0.45, 10), frameMat);
     stem.position.y = 0.25;
     chairGroup.add(stem);
 
+    const legGeo = this.getBoxGeo(0.04, 0.03, 0.34);
     for (let i = 0; i < 5; i += 1) {
-      const leg = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.04, 0.03, 0.34)), frameMat);
+      const leg = new THREE.Mesh(legGeo, frameMat);
       const angle = (i * Math.PI * 2) / 5;
       leg.position.set(Math.sin(angle) * 0.16, 0.04, Math.cos(angle) * 0.16);
       leg.rotation.y = angle;
       chairGroup.add(leg);
     }
 
-    const seat = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.56, 0.09, 0.54)), leatherMat);
+    const seat = new THREE.Mesh(this.getBoxGeo(0.56, 0.09, 0.54), leatherMat);
     seat.position.y = 0.48;
     chairGroup.add(seat);
 
-    const backrest = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.52, 0.68, 0.09)), leatherMat);
+    const backrest = new THREE.Mesh(this.getBoxGeo(0.52, 0.68, 0.09), leatherMat);
     backrest.position.set(0, 0.85, 0.25);
     backrest.rotation.x = 0.08;
     chairGroup.add(backrest);
 
-    const armGeo = this.trackGeo(new THREE.BoxGeometry(0.065, 0.04, 0.38));
+    const armGeo = this.getBoxGeo(0.065, 0.04, 0.38);
     const leftArm = new THREE.Mesh(armGeo, leatherMat);
     leftArm.position.set(-0.31, 0.69, 0.02);
     chairGroup.add(leftArm);
@@ -967,7 +1045,7 @@ export class OfficeSceneManager {
     this.scene.add(chairGroup);
   }
 
-  private buildDustParticles(): void {
+  private buildDustParticles(enabled: boolean): void {
     // Subtle suspended dust particles in the office air (zero runtime allocation)
     const count = 90;
     const positions = new Float32Array(count * 3);
@@ -988,6 +1066,8 @@ export class OfficeSceneManager {
       }),
     );
     const pts = new THREE.Points(geo, mat);
+    pts.visible = enabled;
+    this.dustPoints = pts;
     this.scene.add(pts);
   }
 
@@ -1013,11 +1093,11 @@ export class OfficeSceneManager {
       if (segLen <= 0.05) return;
       const mid = (segStart + segEnd) / 2;
       if (axis === 'z') {
-        const m = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(thickness, h, segLen)), wallMat);
+        const m = new THREE.Mesh(this.getBoxGeo(thickness, h, segLen), wallMat);
         m.position.set(x, y, mid);
         this.scene.add(m);
       } else {
-        const m = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(segLen, h, thickness)), wallMat);
+        const m = new THREE.Mesh(this.getBoxGeo(segLen, h, thickness), wallMat);
         m.position.set(mid, y, x);
         this.scene.add(m);
       }
@@ -1029,17 +1109,19 @@ export class OfficeSceneManager {
   }
 
   private buildAllEightRooms(): void {
-    const wallMat = this.trackMat(
+    const wallMat = this.getSharedMat('wallMat', () =>
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: this.textures.wallColor,
         bumpMap: this.textures.wallBump,
-        bumpScale: 0.016,
-        roughness: 0.86,
+        bumpScale: 0.018,
+        roughness: 0.84,
+        metalness: 0.04,
       }),
     );
-    const darkMetalMat = this.trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x2b313a, roughness: 0.42, metalness: 0.76 }),
+    const darkMetalMat = this.getSharedMat(
+      'darkMetalMat',
+      () => new THREE.MeshStandardMaterial({ color: 0x2b313a, roughness: 0.42, metalness: 0.76 }),
     );
     const steelBrushedMat = this.trackMat(
       new THREE.MeshStandardMaterial({
@@ -1162,23 +1244,27 @@ export class OfficeSceneManager {
     const starMat = this.trackMat(
       new THREE.MeshStandardMaterial({ color: 0xf7e17e, emissive: 0xc99f36, emissiveIntensity: 0.9 }),
     );
+    const starGeo = this.trackGeo(new THREE.OctahedronGeometry(0.11, 0));
     for (const [sx, sy] of [[-1.1, 2.45], [0, 2.62], [1.15, 2.38], [-0.55, 2.15], [0.65, 2.18]]) {
-      const star = new THREE.Mesh(this.trackGeo(new THREE.OctahedronGeometry(0.11, 0)), starMat);
+      const star = new THREE.Mesh(starGeo, starMat);
       star.position.set(sx, sy, -11.48);
       this.scene.add(star);
     }
+    const standBaseGeo = this.getCylGeo(0.14, 0.16, 0.03, 12);
+    const standPoleGeo = this.getCylGeo(0.015, 0.015, 1.15, 8);
+    const micHeadGeo = this.getSphereGeo(0.04, 8, 8);
     for (const mx of [-0.95, 0, 0.95]) {
-      const standBase = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 0.03, 12)), darkMetalMat);
+      const standBase = new THREE.Mesh(standBaseGeo, darkMetalMat);
       standBase.position.set(mx, 0.435, -9.85);
       this.scene.add(standBase);
-      const pole = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 1.15, 8)), darkMetalMat);
+      const pole = new THREE.Mesh(standPoleGeo, darkMetalMat);
       pole.position.set(mx, 1.02, -9.85);
       this.scene.add(pole);
-      const micHead = new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.04, 8, 8)), steelBrushedMat);
+      const micHead = new THREE.Mesh(micHeadGeo, steelBrushedMat);
       micHead.position.set(mx, 1.62, -9.85);
       this.scene.add(micHead);
     }
-    const spkGeo = this.trackGeo(new THREE.BoxGeometry(0.42, 0.34, 0.36));
+    const spkGeo = this.getBoxGeo(0.42, 0.34, 0.36);
     for (const spX of [-1.7, 1.7]) {
       const spk = new THREE.Mesh(spkGeo, darkMetalMat);
       spk.position.set(spX, 0.59, -9.15);
@@ -1190,37 +1276,43 @@ export class OfficeSceneManager {
     const tableMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0xbcb5a2, roughness: 0.6 }));
     const clothMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x7d1f24, roughness: 0.78 }));
     const chairSeatMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x222730, roughness: 0.65 }));
+    const blueHatMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x2f6eb5, roughness: 0.5 }));
+    const goldHatMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0xd4a437, roughness: 0.5 }));
+
+    const tTopGeo = this.getBoxGeo(2.6, 0.06, 0.95);
+    const clothGeo = this.getBoxGeo(2.45, 0.02, 0.85);
+    const tLegGeo = this.getCylGeo(0.025, 0.025, 0.72, 8);
+    const cSeatGeo = this.getBoxGeo(0.36, 0.05, 0.36);
+    const cBackGeo = this.getBoxGeo(0.36, 0.42, 0.05);
+    const hatGeo = this.trackGeo(new THREE.ConeGeometry(0.065, 0.16, 10));
 
     for (const tz of [-6.8, -4.7]) {
       const tableGroup = new THREE.Group();
       tableGroup.position.set(0, 0, tz);
-      const tTop = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(2.6, 0.06, 0.95)), tableMat);
+      const tTop = new THREE.Mesh(tTopGeo, tableMat);
       tTop.position.y = 0.74;
       tableGroup.add(tTop);
-      const cloth = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(2.45, 0.02, 0.85)), clothMat);
+      const cloth = new THREE.Mesh(clothGeo, clothMat);
       cloth.position.y = 0.775;
       tableGroup.add(cloth);
       for (const lx of [-1.1, 1.1]) {
         for (const lz of [-0.36, 0.36]) {
-          const leg = new THREE.Mesh(this.trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 0.72, 8)), darkMetalMat);
+          const leg = new THREE.Mesh(tLegGeo, darkMetalMat);
           leg.position.set(lx, 0.36, lz);
           tableGroup.add(leg);
         }
       }
-      // Chairs & party hats along table
+      // Chairs & party hats along table (reusing shared hat materials & geometries)
       for (const cx of [-0.95, -0.32, 0.32, 0.95]) {
         for (const sideZ of [-0.62, 0.62]) {
-          const seat = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.36, 0.05, 0.36)), chairSeatMat);
+          const seat = new THREE.Mesh(cSeatGeo, chairSeatMat);
           seat.position.set(cx, 0.44, sideZ);
           tableGroup.add(seat);
-          const back = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.36, 0.42, 0.05)), chairSeatMat);
+          const back = new THREE.Mesh(cBackGeo, chairSeatMat);
           back.position.set(cx, 0.66, sideZ + (sideZ < 0 ? -0.16 : 0.16));
           tableGroup.add(back);
         }
-        const hat = new THREE.Mesh(
-          this.trackGeo(new THREE.ConeGeometry(0.065, 0.16, 10)),
-          this.trackMat(new THREE.MeshStandardMaterial({ color: cx < 0 ? 0x2f6eb5 : 0xd4a437, roughness: 0.5 })),
-        );
+        const hat = new THREE.Mesh(hatGeo, cx < 0 ? blueHatMat : goldHatMat);
         hat.position.set(cx, 0.86, 0.08);
         tableGroup.add(hat);
       }
@@ -1323,12 +1415,12 @@ export class OfficeSceneManager {
     this.scene.add(workbench);
 
     // ---- 7. CAM_4A: VENTILACION (x: -8.4..-4.8, z: -3.2..1.4) ----
-    const ventMat = this.trackMat(
+    const ventMat = this.getSharedMat('ventMat', () =>
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: this.textures.ventColor,
-        roughness: 0.42,
-        metalness: 0.76,
+        roughness: 0.44,
+        metalness: 0.72,
       }),
     );
     const ventWest = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.18, 2.4, 4.8)), ventMat);
@@ -1529,20 +1621,50 @@ export class OfficeSceneManager {
     this.rightDarknessVeil.visible = inOfficeView && !systems.rightLightOn;
 
     if (inOfficeView) {
-      this.stageLight.intensity = 0;
-      this.diningLight.intensity = 0;
-      this.kitchenLight.intensity = 0;
-      this.storageLight.intensity = 0;
-      this.ventLight.intensity = 0;
-      this.bathLight.intensity = 0;
+      this.cctvRoomLight.intensity = 0;
     } else {
-      // Subtle fluorescent flicker in Kitchen & Bathroom while inspecting CCTV
-      this.stageLight.intensity = 2.6 + Math.sin(elapsed * 2.2) * 0.35;
-      this.diningLight.intensity = 1.45;
-      this.kitchenLight.intensity = 1.45 + Math.sin(elapsed * 29) * 0.12;
-      this.storageLight.intensity = 1.4;
-      this.ventLight.intensity = 1.35;
-      this.bathLight.intensity = 1.35 + (Math.sin(elapsed * 43) > 0.92 ? -0.6 : 0);
+      const cam = systems.activeCamera;
+      if (cam === 'CAM_1A') {
+        this.cctvRoomLight.color.setHex(0xd47cff);
+        this.cctvRoomLight.position.set(0, 2.75, -9.8);
+        this.cctvRoomLight.distance = 11.0;
+        this.cctvRoomLight.intensity = 2.9 + Math.sin(elapsed * 2.2) * 0.35;
+      } else if (cam === 'CAM_1B') {
+        this.cctvRoomLight.color.setHex(0xffb56b);
+        this.cctvRoomLight.position.set(0, 2.75, -5.2);
+        this.cctvRoomLight.distance = 10.0;
+        this.cctvRoomLight.intensity = 1.65;
+      } else if (cam === 'CAM_2A') {
+        this.cctvRoomLight.color.setHex(0xd6f0ff);
+        this.cctvRoomLight.position.set(6.7, 2.75, -5.7);
+        this.cctvRoomLight.distance = 8.5;
+        this.cctvRoomLight.intensity = 1.65 + Math.sin(elapsed * 29) * 0.14;
+      } else if (cam === 'CAM_2B') {
+        this.cctvRoomLight.color.setHex(0x9bb2cc);
+        this.cctvRoomLight.position.set(-3.7, 2.65, -2.5);
+        this.cctvRoomLight.distance = 9.0;
+        this.cctvRoomLight.intensity = 1.55;
+      } else if (cam === 'CAM_3A') {
+        this.cctvRoomLight.color.setHex(0x9bb2cc);
+        this.cctvRoomLight.position.set(3.7, 2.65, -2.5);
+        this.cctvRoomLight.distance = 9.0;
+        this.cctvRoomLight.intensity = 1.55;
+      } else if (cam === 'CAM_3B') {
+        this.cctvRoomLight.color.setHex(0xffaa52);
+        this.cctvRoomLight.position.set(-6.6, 2.35, -5.4);
+        this.cctvRoomLight.distance = 8.5;
+        this.cctvRoomLight.intensity = 1.55;
+      } else if (cam === 'CAM_4A') {
+        this.cctvRoomLight.color.setHex(0x4f99d9);
+        this.cctvRoomLight.position.set(-6.6, 1.65, -0.6);
+        this.cctvRoomLight.distance = 8.0;
+        this.cctvRoomLight.intensity = 1.5;
+      } else {
+        this.cctvRoomLight.color.setHex(0xc2e6dd);
+        this.cctvRoomLight.position.set(6.7, 2.75, -1.1);
+        this.cctvRoomLight.distance = 8.5;
+        this.cctvRoomLight.intensity = 1.55 + (Math.sin(elapsed * 43) > 0.92 ? -0.65 : 0);
+      }
     }
 
     const buzz = 0.92 + Math.sin(elapsed * 54) * 0.08;
@@ -1576,19 +1698,32 @@ export class OfficeSceneManager {
   }
 
   dispose(): void {
+    this.interactables.length = 0;
     for (const rig of this.animatronicRigs.values()) {
       rig.dispose();
     }
     this.animatronicRigs.clear();
+    this.sharedRigAssets.dispose();
     for (const geo of this.geometries) {
       geo.dispose();
     }
+    for (const geo of this.geoCache.values()) {
+      geo.dispose();
+    }
+    this.geoCache.clear();
     for (const mat of this.materials) {
       mat.dispose();
     }
+    for (const mat of this.matCache.values()) {
+      mat.dispose();
+    }
+    this.matCache.clear();
     this.textures.dispose();
     this.envRT.dispose();
+    this.bloomPass?.dispose();
+    this.postPass?.dispose();
     this.composer?.dispose();
+    this.scene.clear();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

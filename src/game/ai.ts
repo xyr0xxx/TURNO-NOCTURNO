@@ -236,9 +236,14 @@ export class AIDirector {
   private buildOccupancyFor(agent: NodeAnimatronicAgent): RoomOccupancyContext {
     const occupiedRooms = new Set<CameraFeedId>();
     let ventBusy = false;
+    let anyAttacking = false;
 
     for (const other of this.agents) {
-      if (other === agent || other.mode === 'attacking') continue;
+      if (other === agent) continue;
+      if (other.mode === 'attacking') {
+        anyAttacking = true;
+        continue;
+      }
       occupiedRooms.add(other.currentRoom);
       if (other.targetRoom) {
         occupiedRooms.add(other.targetRoom);
@@ -251,6 +256,7 @@ export class AIDirector {
     return {
       occupiedRooms,
       ventBusy,
+      anyAttacking,
       onCongestedNeighbors: (neighbors) => {
         for (const other of this.agents) {
           if (other !== agent && neighbors.includes(other.currentRoom)) {

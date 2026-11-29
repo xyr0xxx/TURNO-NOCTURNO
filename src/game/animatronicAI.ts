@@ -21,7 +21,12 @@ import type {
 } from './types';
 
 export type AnimatronicAudioCue =
-  | { kind: 'step'; side: DoorSide | 'center'; distanceNorm: number }
+  | {
+      kind: 'step';
+      side: DoorSide | 'center';
+      distanceNorm: number;
+      position: [number, number, number];
+    }
   | { kind: 'door_blocked'; side: DoorSide }
   | { kind: 'spotted_at_door'; side: DoorSide }
   | { kind: 'vent_warning'; side: DoorSide }
@@ -39,6 +44,7 @@ export type AnimatronicAudioCue =
 export interface RoomOccupancyContext {
   occupiedRooms: ReadonlySet<CameraFeedId>;
   ventBusy: boolean;
+  anyAttacking?: boolean;
   onCongestedNeighbors?: (neighbors: CameraFeedId[]) => void;
 }
 
@@ -521,7 +527,7 @@ export class NodeAnimatronicAgent implements FutureEntityAgent {
       if (allNeighbors.length > 0) {
         occupancy?.onCongestedNeighbors?.(allNeighbors);
       }
-      // Espera oculto un instante mientras despeja CAM_3B o CAM_2B
+      // Espera oculto brevemente hasta que CAM_3B o CAM_2B se despejen, sin re-evaluar ataque
       this.ventProgress = 0.99;
       return;
     }
@@ -611,6 +617,12 @@ export class NodeAnimatronicAgent implements FutureEntityAgent {
       return;
     }
 
+    // Si otro animatronico ya inicio el jumpscare, congelar este agente para evitar ataques dobles
+    if (occupancy?.anyAttacking) {
+      this.validateInvariants();
+      return;
+    }
+
     // 2. Viaje por ducto de ventilacion (Vesper-04 / Skitter-09)
     if (this.mode === 'in_vent' && this.ventBranch) {
       this.ventProgress = Math.min(1, this.ventProgress + dt / Math.max(1.0, this.ventDuration));
@@ -637,7 +649,7 @@ export class NodeAnimatronicAgent implements FutureEntityAgent {
       }
 
       if (this.ventProgress >= 1) {
-        if (state.systems.sealedVent === this.ventBranch) {
+        if (this.ventBlockedEmitted || state.systems.sealedVent === this.ventBranch) {
           this.triggerRetreatFromVent(this.ventBranch, occupancy);
         } else {
           this.triggerAttack(this.ventBranch, true);
@@ -771,6 +783,7 @@ export class NodeAnimatronicAgent implements FutureEntityAgent {
           kind: 'step',
           side: this.getSideForRoom(this.currentRoom),
           distanceNorm: distNorm,
+          position: [this.worldPosition[0], this.worldPosition[1], this.worldPosition[2]],
         };
       }
 
